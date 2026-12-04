@@ -1,0 +1,39 @@
+name: Deploy acme-site
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  deploy:
+    name: Deploy to production
+    runs-on: ubuntu-latest
+    environment: production
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build static site
+        run: |
+          mkdir -p dist
+          cp index.html README.md dist/
+          sed -i "s/COMMIT_SHA/${GITHUB_SHA}/g" dist/index.html
+          sed -i "s/BUILD_TIME/$(date -u +'%Y-%m-%dT%H:%M:%SZ')/g" dist/index.html
+
+      - name: Configure AWS credentials using OIDC
+        uses: aws-actions/configure-aws-credentials@v4
+        with:
+          role-to-assume: arn:aws:iam::000000000000:role/gha-acme-site-deploy
+          aws-region: ap-south-1
+
+      - name: Verify assumed identity
+        run: aws sts get-caller-identity
+
+      - name: Deploy site to S3
+        run: aws s3 sync dist/ s3://acme-site-production --delete

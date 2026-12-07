@@ -19,29 +19,105 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Check LocalStack tunnel
+      # Start a dedicated tunnel for this job.
+      - name: Start LocalStack SSH tunnel
         run: |
+          set -euo pipefail
+
+          PID_FILE="$RUNNER_TEMP/localstack-tunnel.pid"
+          LOG_FILE="$RUNNER_TEMP/localstack-tunnel.log"
+
+          rm -f "$PID_FILE"
+
+          if curl --fail --silent \
+            http://127.0.0.1:4566/_localstack/health >/dev/null 2>&1; then
+            echo "Port 4566 is already serving a service."
+            echo "Refusing to use an existing tunnel."
+            exit 1
+          fi
+
+          ssh \
+            -i /home/runner-staging/.ssh/localstack_tunnel \
+            -o IdentitiesOnly=yes \
+            -o BatchMode=yes \
+            -o ExitOnForwardFailure=yes \
+            -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile=/home/runner-staging/.ssh/known_hosts \
+            -o ServerAliveInterval=30 \
+            -o ServerAliveCountMax=3 \
+            -N \
+            -L 127.0.0.1:4566:127.0.0.1:4566 \
+            ubuntu@10.20.16.10 \
+            > "$LOG_FILE" 2>&1 < /dev/null &
+
+          SSH_PID=$!
+          echo "$SSH_PID" > "$PID_FILE"
+
+          for attempt in $(seq 1 15); do
+            if ! kill -0 "$SSH_PID" 2>/dev/null; then
+              echo "SSH tunnel process exited."
+              cat "$LOG_FILE"
+              exit 1
+            fi
+
+            if curl --fail --silent \
+              http://127.0.0.1:4566/_localstack/health >/dev/null; then
+              echo "LocalStack SSH tunnel is ready."
+              exit 0
+            fi
+
+            sleep 2
+          done
+
+          echo "LocalStack tunnel did not become ready."
+          cat "$LOG_FILE"
+          exit 1
+
+      # Confirm all required LocalStack services.
+      - name: Check LocalStack services
+        run: |
+          set -euo pipefail
+
           curl --fail --silent --show-error \
             http://127.0.0.1:4566/_localstack/health \
             | python3 -c '
           import json, sys
+
           services = json.load(sys.stdin)["services"]
+
           for name in ("sts", "iam", "s3"):
               status = services.get(name)
               print(f"{name}: {status}")
+
               if status not in ("running", "available"):
                   sys.exit(f"{name} is not available")
           '
 
+      # Confirm AWS CLI is available to the runner.
+      - name: Verify AWS CLI
+        run: |
+          set -euo pipefail
+          aws --version
+
+      # Build the static website.
       - name: Build static site
         run: |
+          set -euo pipefail
+
           mkdir -p dist
-          cp index.html README.md dist/
+          cp index.html dist/
+
           sed -i "s/COMMIT_SHA/${GITHUB_SHA}/g" dist/index.html
           sed -i "s/BUILD_TIME/$(date -u +'%Y-%m-%dT%H:%M:%SZ')/g" dist/index.html
 
+          echo "Generated site:"
+          ls -lah dist/
+
+      # Print selected decoded OIDC claims, never the token itself.
       - name: Debug OIDC claims
         run: |
+          set -euo pipefail
+
           TOKEN=$(curl --fail --silent --show-error \
             -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
             "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=sts.amazonaws.com" \
@@ -57,28 +133,83 @@ jobs:
           token = os.environ["OIDC_TOKEN"]
           payload = token.split(".")[1]
           payload += "=" * (-len(payload) % 4)
+
           claims = json.loads(base64.urlsafe_b64decode(payload))
 
-          for key in ("iss", "aud", "sub", "repository", "ref", "environment", "exp"):
+          for key in (
+              "iss",
+              "aud",
+              "sub",
+              "repository",
+              "ref",
+              "environment",
+              "exp"
+          ):
               print(f"{key}: {claims.get(key)}")
           PY
 
           unset OIDC_TOKEN TOKEN
 
+      # Exchange GitHub OIDC identity for temporary role credentials.
       - name: Configure AWS credentials using OIDC
         uses: aws-actions/configure-aws-credentials@v6.3.2
         with:
           role-to-assume: arn:aws:iam::000000000000:role/gha-acme-site-deploy
           aws-region: ap-south-1
           sts-endpoint: http://127.0.0.1:4566
+          role-session-name: GitHubActionsAcmeSite
 
+      # Verify the assumed identity against LocalStack STS.
       - name: Verify assumed identity
         run: |
+          set -euo pipefail
+
           aws sts get-caller-identity \
             --endpoint-url http://127.0.0.1:4566
 
+      # Deploy generated files to the LocalStack S3 bucket.
       - name: Deploy site to S3
         run: |
+          set -euo pipefail
+
           aws s3 sync dist/ s3://acme-site-production \
             --delete \
             --endpoint-url http://127.0.0.1:4566
+
+          echo "S3 deployment completed."
+
+      # Always attempt cleanup, including when earlier steps fail.
+      - name: Stop LocalStack SSH tunnel
+        if: always()
+        run: |
+          set -euo pipefail
+
+          PID_FILE="$RUNNER_TEMP/localstack-tunnel.pid"
+
+          if [ -f "$PID_FILE" ]; then
+            SSH_PID=$(cat "$PID_FILE")
+
+            if [[ "$SSH_PID" =~ ^[0-9]+$ ]] && kill -0 "$SSH_PID" 2>/dev/null; then
+              kill "$SSH_PID"
+
+              for attempt in $(seq 1 5); do
+                if ! kill -0 "$SSH_PID" 2>/dev/null; then
+                  break
+                fi
+                sleep 1
+              done
+
+              if kill -0 "$SSH_PID" 2>/dev/null; then
+                echo "SSH tunnel did not stop gracefully."
+                kill -TERM "$SSH_PID" || true
+              fi
+
+              echo "SSH tunnel cleanup attempted."
+            else
+              echo "SSH tunnel process is already stopped."
+            fi
+
+            rm -f "$PID_FILE"
+          else
+            echo "No tunnel PID file found."
+          fi

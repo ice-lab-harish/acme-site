@@ -12,12 +12,26 @@ permissions:
 jobs:
   deploy:
     name: Deploy to production
-    runs-on: ubuntu-latest
+    runs-on: [self-hosted, Linux, X64, staging]
     environment: production
 
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Check LocalStack tunnel
+        run: |
+          curl --fail --silent --show-error \
+            http://127.0.0.1:4566/_localstack/health \
+            | python3 -c '
+          import json, sys
+          services = json.load(sys.stdin)["services"]
+          for name in ("sts", "iam", "s3"):
+              status = services.get(name)
+              print(f"{name}: {status}")
+              if status not in ("running", "available"):
+                  sys.exit(f"{name} is not available")
+          '
 
       - name: Build static site
         run: |
@@ -52,13 +66,19 @@ jobs:
           unset OIDC_TOKEN TOKEN
 
       - name: Configure AWS credentials using OIDC
-        uses: aws-actions/configure-aws-credentials@v4
+        uses: aws-actions/configure-aws-credentials@v6.3.2
         with:
           role-to-assume: arn:aws:iam::000000000000:role/gha-acme-site-deploy
           aws-region: ap-south-1
+          sts-endpoint: http://127.0.0.1:4566
 
       - name: Verify assumed identity
-        run: aws sts get-caller-identity
+        run: |
+          aws sts get-caller-identity \
+            --endpoint-url http://127.0.0.1:4566
 
       - name: Deploy site to S3
-        run: aws s3 sync dist/ s3://acme-site-production --delete
+        run: |
+          aws s3 sync dist/ s3://acme-site-production \
+            --delete \
+            --endpoint-url http://127.0.0.1:4566

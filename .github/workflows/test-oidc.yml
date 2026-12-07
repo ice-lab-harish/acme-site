@@ -1,0 +1,151 @@
+name: Test OIDC Without Production Environment
+
+on:
+  push:
+    branches:
+      - test-oidc
+
+permissions:
+  id-token: write
+  contents: read
+
+jobs:
+  test-oidc:
+    name: Verify production role denies test branch
+    runs-on: [self-hosted, Linux, X64, staging]
+
+    steps:
+      - name: Start LocalStack SSH tunnel
+        run: |
+          set -euo pipefail
+
+          PID_FILE="$RUNNER_TEMP/localstack-tunnel-test.pid"
+          LOG_FILE="$RUNNER_TEMP/localstack-tunnel-test.log"
+
+          rm -f "$PID_FILE"
+
+          if curl --fail --silent \
+            http://127.0.0.1:4566/_localstack/health >/dev/null 2>&1; then
+            echo "Port 4566 is already serving a service."
+            exit 1
+          fi
+
+          ssh \
+            -i /home/runner-staging/.ssh/localstack_tunnel \
+            -o IdentitiesOnly=yes \
+            -o BatchMode=yes \
+            -o ExitOnForwardFailure=yes \
+            -o StrictHostKeyChecking=yes \
+            -o UserKnownHostsFile=/home/runner-staging/.ssh/known_hosts \
+            -N \
+            -L 127.0.0.1:4566:127.0.0.1:4566 \
+            ubuntu@10.20.16.10 \
+            > "$LOG_FILE" 2>&1 < /dev/null &
+
+          SSH_PID=$!
+          echo "$SSH_PID" > "$PID_FILE"
+
+          for attempt in $(seq 1 15); do
+            if ! kill -0 "$SSH_PID" 2>/dev/null; then
+              cat "$LOG_FILE"
+              exit 1
+            fi
+
+            if curl --fail --silent \
+              http://127.0.0.1:4566/_localstack/health >/dev/null; then
+              echo "LocalStack SSH tunnel is ready."
+              exit 0
+            fi
+
+            sleep 2
+          done
+
+          cat "$LOG_FILE"
+          exit 1
+
+      - name: Check LocalStack services
+        run: |
+          set -euo pipefail
+
+          curl --fail --silent --show-error \
+            http://127.0.0.1:4566/_localstack/health \
+            | python3 -c '
+          import json, sys
+          services = json.load(sys.stdin)["services"]
+
+          for name in ("sts", "iam"):
+              status = services.get(name)
+              print(f"{name}: {status}")
+              if status not in ("running", "available"):
+                  sys.exit(f"{name} is not available")
+          '
+
+      - name: Debug OIDC claims
+        run: |
+          set -euo pipefail
+
+          TOKEN=$(curl --fail --silent --show-error \
+            -H "Authorization: bearer ${ACTIONS_ID_TOKEN_REQUEST_TOKEN}" \
+            "${ACTIONS_ID_TOKEN_REQUEST_URL}&audience=sts.amazonaws.com" \
+            | python3 -c 'import json,sys; print(json.load(sys.stdin)["value"])')
+
+          export OIDC_TOKEN="$TOKEN"
+
+          python3 - <<'PY'
+          import os
+          import json
+          import base64
+
+          token = os.environ["OIDC_TOKEN"]
+          payload = token.split(".")[1]
+          payload += "=" * (-len(payload) % 4)
+          claims = json.loads(base64.urlsafe_b64decode(payload))
+
+          for key in ("iss", "aud", "sub", "repository", "ref", "environment"):
+              print(f"{key}: {claims.get(key)}")
+          PY
+
+          unset OIDC_TOKEN TOKEN
+
+      - name: Attempt production role assumption
+        id: assume
+        continue-on-error: true
+        uses: aws-actions/configure-aws-credentials@v6.3.2
+        with:
+          role-to-assume: arn:aws:iam::000000000000:role/gha-acme-site-deploy
+          aws-region: ap-south-1
+          sts-endpoint: http://127.0.0.1:4566
+          role-session-name: GitHubActionsNegativeTest
+
+      - name: Confirm expected denial
+        if: steps.assume.outcome == 'failure'
+        run: |
+          echo "PASS: Production role assumption was denied for test-oidc."
+
+      - name: Fail if role assumption unexpectedly succeeds
+        if: steps.assume.outcome == 'success'
+        run: |
+          echo "FAIL: test-oidc unexpectedly assumed the production role."
+          exit 1
+
+      - name: Stop LocalStack SSH tunnel
+        if: always()
+        run: |
+          set -euo pipefail
+
+          PID_FILE="$RUNNER_TEMP/localstack-tunnel-test.pid"
+
+          if [ -f "$PID_FILE" ]; then
+            SSH_PID=$(cat "$PID_FILE")
+
+            if [[ "$SSH_PID" =~ ^[0-9]+$ ]] && kill -0 "$SSH_PID" 2>/dev/null; then
+              kill "$SSH_PID" || true
+              echo "SSH tunnel cleanup attempted."
+            else
+              echo "SSH tunnel process is already stopped."
+            fi
+
+            rm -f "$PID_FILE"
+          else
+            echo "No tunnel PID file found."
+          fi
